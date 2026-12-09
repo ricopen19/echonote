@@ -276,17 +276,23 @@ def _do_transcribe(audio_path, engine, model_size, language, do_diarize, diarize
     )
 
 
-def _do_apply_speakers(segments: list[dict], df):
+def _rename_speakers(items: list[dict], df) -> list[dict]:
+    """話者表の名前を話者ラベルから付け直す。ラベルは "label" に保ち、名前が空欄ならラベルに戻す。"""
     rows = df.values.tolist() if hasattr(df, "values") else (df or [])
     mapping = {
         str(row[0]): str(row[1]).strip()
         for row in rows
-        if len(row) >= 2 and row[0] and str(row[1]).strip()
+        if len(row) >= 2 and row[0] and row[1] is not None and str(row[1]).strip()
     }
-    updated = [
-        {**seg, "speaker": mapping.get(seg.get("speaker", ""), seg.get("speaker", ""))}
-        for seg in segments
-    ]
+    updated = []
+    for item in items:
+        label = item.get("label") or item.get("speaker", "")
+        updated.append({**item, "label": label, "speaker": mapping.get(label, label) if label else ""})
+    return updated
+
+
+def _do_apply_speakers(segments: list[dict], df):
+    updated = _rename_speakers(segments, df)
     new_speakers = sorted({s.get("speaker", "") for s in updated if s.get("speaker")})
     return updated, exporter.segments_to_transcript(updated), gr.update(choices=["全話者"] + new_speakers, value="全話者")
 
@@ -486,7 +492,7 @@ def _do_paste_diarize(audio_path, paste_text, n_speakers_val, min_turn_sec):
         raise gr.Error("テキストを貼り付けてください。")
 
     n_speakers = None
-    if n_speakers_val is not None:
+    if n_speakers_val:
         n_speakers = max(2, int(n_speakers_val))
 
     yield [], "⏳ 話者分離中（数分かかります）...", "", gr.update(visible=False), gr.update(visible=False), gr.update(visible=False), gr.update(choices=["全話者"], value="全話者"), gr.update(visible=False)
@@ -517,13 +523,7 @@ def _do_paste_diarize(audio_path, paste_text, n_speakers_val, min_turn_sec):
 
 
 def _do_paste_apply_speakers(aligned: list[dict], df):
-    rows = df.values.tolist() if hasattr(df, "values") else (df or [])
-    mapping = {
-        str(row[0]): str(row[1]).strip()
-        for row in rows
-        if len(row) >= 2 and row[0] and str(row[1]).strip()
-    }
-    updated = [{**b, "speaker": mapping.get(b["speaker"], b["speaker"])} for b in aligned]
+    updated = _rename_speakers(aligned, df)
     new_speakers = sorted({b["speaker"] for b in updated})
     return updated, _aligned_to_text(updated), gr.update(choices=["全話者"] + new_speakers, value="全話者", interactive=True)
 
@@ -541,6 +541,7 @@ def _do_paste_refine(aligned: list[dict], llm_url: str, llm_model: str):
         updated = diarizer.refine_speakers_with_llm(aligned, llm_url, llm_model)
     except Exception as e:
         raise gr.Error(f"LLM補正エラー: {e}") from e
+    updated = [{**b, "label": b["speaker"]} for b in updated]  # 補正結果を新しいラベルにする
     new_speakers = sorted({b["speaker"] for b in updated})
     df_data = [[spk, ""] for spk in new_speakers]
     return (
@@ -651,7 +652,7 @@ def build_ui() -> gr.Blocks:
                             label="話者数（空欄で自動検出）",
                             value=None,
                             precision=0,
-                            minimum=2,
+                            minimum=0,  # 空欄は 0 で届く。0・空欄は自動推定
                             maximum=20,
                             info="参加者全員の人数を入力（ほぼ聞くだけの参加者も含む）",
                         )
@@ -905,7 +906,7 @@ def build_ui() -> gr.Blocks:
                             label="話者数（空欄で自動検出）",
                             value=None,
                             precision=0,
-                            minimum=2,
+                            minimum=0,  # 空欄は 0 で届く。0・空欄は自動推定
                             maximum=20,
                         )
                         paste_min_turn = gr.Slider(
