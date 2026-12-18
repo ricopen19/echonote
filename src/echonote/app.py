@@ -171,7 +171,7 @@ def _load_prompt(name: str) -> str:
 
 
 def _build_prompt(template_text: str, segments: list[cfg.Settings]) -> str:
-    transcript = exporter.segments_to_transcript(segments)
+    transcript = exporter.segments_to_text(segments)
     return template_text.replace("{transcript}", transcript)
 
 
