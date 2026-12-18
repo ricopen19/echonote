@@ -32,8 +32,13 @@ _HAAS_MODEL_FILES = (
     "tokens.txt",
 )
 _HAAS_MODEL_DIR = Path.home() / ".cache" / "echonote" / "haas-ja-int8"
-_SILERO_VAD_REPO = "R4kSo1997/sherpa-onnx-silero-vad-v5"
-_SILERO_VAD_PATH = Path.home() / ".cache" / "echonote" / "silero_vad.onnx"
+_HAAS_MIN_CUT_SEC = 22
+_HAAS_MAX_CHUNK_SEC = 30
+_HAAS_ENERGY_FRAME = 640  # 40ms @ 16kHz
+_HAAS_PAUSE_SEC = 1.0
+_HAAS_MAX_SEG_SEC = 10.0
+_HAAS_END_PAD_SEC = 0.3
+_HAAS_SENTENCE_END = ("。", "？", "！", "?", "!")
 _haas_cache: dict = {}  # recognizer のシングルトンキャッシュ
 
 # Windows: システム環境の古い ORT DLL が sherpa-onnx に混入するのを防ぐため
@@ -61,21 +66,17 @@ def _get_cpu_threads() -> int:
 
 
 def haas_models_cached() -> bool:
-    """Haas モデルと Silero VAD モデルがローカルにキャッシュ済みか返す。"""
-    return (
-        all((_HAAS_MODEL_DIR / f).exists() for f in _HAAS_MODEL_FILES)
-        and _SILERO_VAD_PATH.exists()
-    )
+    """Haas モデルがローカルにキャッシュ済みか返す。"""
+    return all((_HAAS_MODEL_DIR / f).exists() for f in _HAAS_MODEL_FILES)
 
 
-def _ensure_haas_assets() -> tuple[Path, Path]:
-    """Haas モデルと Silero VAD モデルを返す。未DLなら自動ダウンロード。"""
-    from huggingface_hub import hf_hub_download, snapshot_download
+def _ensure_haas_assets() -> Path:
+    """Haas モデルディレクトリを返す。未DLなら自動ダウンロード。"""
+    from huggingface_hub import snapshot_download
 
     _HAAS_MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    _SILERO_VAD_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-    if not all((_HAAS_MODEL_DIR / f).exists() for f in _HAAS_MODEL_FILES):
+    if not haas_models_cached():
         print("[transcriber] Haas モデルをダウンロード中（初回のみ）...", flush=True)
         snapshot_download(
             repo_id=_HAAS_MODEL_REPO,
@@ -83,15 +84,7 @@ def _ensure_haas_assets() -> tuple[Path, Path]:
             allow_patterns=list(_HAAS_MODEL_FILES),
         )
 
-    if not _SILERO_VAD_PATH.exists():
-        print("[transcriber] Silero VAD モデルをダウンロード中（初回のみ）...", flush=True)
-        hf_hub_download(
-            repo_id=_SILERO_VAD_REPO,
-            filename="silero_vad.onnx",
-            local_dir=str(_SILERO_VAD_PATH.parent),
-        )
-
-    return _HAAS_MODEL_DIR, _SILERO_VAD_PATH
+    return _HAAS_MODEL_DIR
 
 
 def _get_haas_recognizer():
@@ -99,7 +92,7 @@ def _get_haas_recognizer():
     import sherpa_onnx
 
     if "recognizer" not in _haas_cache:
-        model_dir, _ = _ensure_haas_assets()
+        model_dir = _ensure_haas_assets()
         _haas_cache["recognizer"] = sherpa_onnx.OfflineRecognizer.from_transducer(
             encoder=str(model_dir / "encoder.int8.onnx"),
             decoder=str(model_dir / "decoder.int8.onnx"),
@@ -112,27 +105,85 @@ def _get_haas_recognizer():
     return _haas_cache["recognizer"]
 
 
+def _split_haas_chunks(audio) -> list[tuple[int, object]]:
+    """16kHz 音声を 30 秒以下の塊に分割する（22〜30 秒でエネルギー最小の箇所を切る）。"""
+    if len(audio) == 0:
+        return []
+
+    max_samples = _HAAS_MAX_CHUNK_SEC * _SAMPLE_RATE
+    min_cut = _HAAS_MIN_CUT_SEC * _SAMPLE_RATE
+    chunks: list[tuple[int, object]] = []
+    offset = 0
+
+    while len(audio) - offset > max_samples:
+        stop = min(max_samples, len(audio) - offset - _SAMPLE_RATE)
+        end = stop - stop % _HAAS_ENERGY_FRAME
+        region = audio[offset + min_cut : offset + end].reshape(-1, _HAAS_ENERGY_FRAME)
+        min_idx = int((region**2).mean(axis=1).argmin())
+        cut = min_cut + min_idx * _HAAS_ENERGY_FRAME + _HAAS_ENERGY_FRAME // 2
+        chunks.append((offset, audio[offset : offset + cut]))
+        offset += cut
+
+    chunks.append((offset, audio[offset:]))
+    return chunks
+
+
+def _segmentize_haas_tokens(
+    tokens: list[str],
+    timestamps: list[float],
+    chunk_start_sec: float,
+    chunk_end_sec: float,
+) -> list[Segment]:
+    """トークン列と時刻列（塊先頭からの秒）を区切り条件に従ってセグメント化する。"""
+    segments: list[Segment] = []
+    cur: dict | None = None
+
+    def _flush() -> None:
+        if cur is None:
+            return
+        text = cur["text"].replace("▁", "").strip()
+        if text:
+            segments.append(
+                {
+                    "start": cur["start"],
+                    "end": min(cur["last"] + _HAAS_END_PAD_SEC, chunk_end_sec),
+                    "text": text,
+                }
+            )
+
+    for tok, ts in zip(tokens, timestamps):
+        st = chunk_start_sec + ts
+        if cur is not None and (
+            st - cur["last"] >= _HAAS_PAUSE_SEC or st - cur["start"] >= _HAAS_MAX_SEG_SEC
+        ):
+            _flush()
+            cur = None
+        if cur is None:
+            cur = {"start": st, "text": "", "last": st}
+        cur["text"] += tok
+        cur["last"] = st
+        if tok.endswith(_HAAS_SENTENCE_END):
+            _flush()
+            cur = None
+
+    _flush()
+    return segments
+
+
 def _stream_haas(
     audio_path: str,
     on_chunk: Callable[[int, int, float, float], None] | None = None,
 ):
-    """Haas + Silero VAD で音声を転写し、セグメントを順次 yield する。"""
+    """Haas-ja（sherpa-onnx）で音声を転写し、セグメントを順次 yield する。"""
     import numpy as np
-    import sherpa_onnx
 
-    _SR = 16_000
-    _VAD_WINDOW = 512  # Silero VAD の処理単位
-    # 話者分離の粒度を保つため20秒でハードクリップする
-    _MAX_SAMPLES = int(20 * _SR)
-
-    _, silero_path = _ensure_haas_assets()
     recognizer = _get_haas_recognizer()
 
     # 16kHz WAV に変換
     tmp_wav = tempfile.mktemp(suffix=".wav")
     try:
         subprocess.run(
-            ["ffmpeg", "-y", "-i", audio_path, "-ar", str(_SR), "-ac", "1", "-c:a", "pcm_s16le", tmp_wav],
+            ["ffmpeg", "-y", "-i", audio_path, "-ar", str(_SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", tmp_wav],
             capture_output=True,
             check=True,
         )
@@ -143,61 +194,26 @@ def _stream_haas(
         with suppress(OSError):
             os.unlink(tmp_wav)
 
-    # Silero VAD で音声区間を検出
-    vad_config = sherpa_onnx.VadModelConfig(
-        silero_vad=sherpa_onnx.SileroVadModelConfig(
-            model=str(silero_path),
-            threshold=0.12,
-            min_silence_duration=1.2,
-            min_speech_duration=0.3,
-            max_speech_duration=15.0,
-        ),
-        sample_rate=_SR,
-    )
-    vad = sherpa_onnx.VoiceActivityDetector(vad_config, buffer_size_in_seconds=60)
-
-    speech_segments: list[tuple[int, np.ndarray]] = []
-
-    def _drain_vad() -> None:
-        while not vad.empty():
-            seg = vad.front
-            speech_segments.append((seg.start, np.array(seg.samples, dtype=np.float32)))
-            vad.pop()
-
-    for i in range(0, len(audio), _VAD_WINDOW):
-        chunk = audio[i : i + _VAD_WINDOW]
-        if len(chunk) < _VAD_WINDOW:
-            chunk = np.pad(chunk, (0, _VAD_WINDOW - len(chunk)))
-        vad.accept_waveform(chunk)
-        _drain_vad()  # バッファ溢れを防ぐため投入ごとにポップ
-
-    vad.flush()  # 末尾セグメントを確定（忘れると消失する）
-    _drain_vad()
-
-    # VADが max_speech_duration を超えるセグメントを返す場合があるため
-    # アプリ側で _MAX_SAMPLES でハードクリップして分割する
-    clipped: list[tuple[int, np.ndarray]] = []
-    for start_sample, samples in speech_segments:
-        offset = 0
-        while offset < len(samples):
-            clipped.append((start_sample + offset, samples[offset : offset + _MAX_SAMPLES]))
-            offset += _MAX_SAMPLES
-
-    total = len(clipped)
-    for idx, (start_sample, samples) in enumerate(clipped):
-        start_sec = start_sample / _SR
-        end_sec = start_sec + len(samples) / _SR
+    chunks = _split_haas_chunks(audio)
+    total = len(chunks)
+    for idx, (start_sample, samples) in enumerate(chunks):
+        chunk_start_sec = start_sample / _SAMPLE_RATE
+        chunk_end_sec = chunk_start_sec + len(samples) / _SAMPLE_RATE
 
         if on_chunk:
-            on_chunk(idx, total, start_sec / 60, end_sec / 60)
+            on_chunk(idx, total, chunk_start_sec / 60, chunk_end_sec / 60)
 
         stream = recognizer.create_stream()
-        stream.accept_waveform(_SR, samples)
+        stream.accept_waveform(_SAMPLE_RATE, samples)
         recognizer.decode_stream(stream)
-        text = stream.result.text.strip()
+        result = stream.result
 
-        if text:
-            yield {"start": start_sec, "end": end_sec, "text": text}
+        yield from _segmentize_haas_tokens(
+            result.tokens,
+            result.timestamps,
+            chunk_start_sec=chunk_start_sec,
+            chunk_end_sec=chunk_end_sec,
+        )
 
 
 def _check_ffmpeg() -> None:
