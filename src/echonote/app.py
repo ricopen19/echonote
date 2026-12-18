@@ -177,16 +177,7 @@ def _build_prompt(template_text: str, segments: list[cfg.Settings]) -> str:
 
 # ── Tab 1: 文字起こし ──────────────────────────────────────────────────────────
 
-def _model_cached(model_size: str) -> bool:
-    """faster-whisper モデルがローカルにキャッシュ済みか確認する。"""
-    import glob
-    import os
-    cache = os.path.expanduser("~/.cache/huggingface/hub")
-    pattern = f"{cache}/models--Systran--faster-whisper-{model_size}"
-    return bool(glob.glob(pattern))
-
-
-def _do_transcribe(audio_path, engine, model_size, language, do_diarize, diarize_backend, n_speakers_val, chunk_minutes_str, trim_start, trim_end):
+def _do_transcribe(audio_path, engine, model_size, language, do_diarize, diarize_backend, n_speakers_val, trim_start, trim_end):
     if audio_path is None:
         raise gr.Error("音声ファイルをアップロードしてください。")
 
@@ -194,42 +185,36 @@ def _do_transcribe(audio_path, engine, model_size, language, do_diarize, diarize
     if trim_start > 0 or (duration > 0 and trim_end < duration - 1):
         audio_path = trimmer.trim(audio_path, trim_start, trim_end if trim_end > 0 else 0)
 
-    chunk_minutes = int(chunk_minutes_str.replace("分", ""))
     llm.try_unload(_SETTINGS.effective_llm_url(), _SETTINGS.effective_llm_model())
 
-    engine_key = "moonshine" if engine == "Moonshine" else "whisper"
-    if engine_key == "moonshine":
-        init_status = "⏳ Moonshine モデルを読み込み中（初回はダウンロードあり）..."
-    elif _SETTINGS.platform.value == "mac":
-        init_status = "⏳ モデルを読み込み中..."
-    elif not _model_cached(model_size):
-        init_status = f"⬇️ faster-whisper/{model_size} モデルをダウンロード中（初回のみ）..."
+    is_mac = _SETTINGS.platform == cfg.Platform.MAC
+    engine_key = "whisper" if (is_mac and engine == "Whisper") else "haas"
+    if engine_key == "haas":
+        if not transcriber.haas_models_cached():
+            init_status = "⬇️ Haas（日本語）モデル（約660MB）をダウンロード中（初回のみ）..."
+        else:
+            init_status = "⏳ Haas（日本語）モデルを読み込み中..."
     else:
-        init_status = "⏳ モデルを読み込み中..."
+        init_status = "⏳ Whisper モデルを読み込み中..."
 
     yield [], "", gr.update(visible=False), gr.update(visible=False), init_status, gr.update(choices=["全話者"], value="全話者")
 
     status = {"text": "🔄 文字起こし中..."}
 
     def on_chunk(idx: int, total: int, start_min: float, end_min: float) -> None:
-        if total == 1:
-            status["text"] = "🔄 文字起こし中..."
-        else:
-            status["text"] = (
-                f"🔄 チャンク {idx + 1} / {total} 処理中"
-                f"（{start_min:.0f}〜{end_min:.0f} 分）"
-            )
+        status["text"] = (
+            f"🔄 区間 {idx + 1} / {total} 処理中"
+            f"（{start_min:.0f}〜{end_min:.0f} 分）"
+        )
 
     segments: list[dict] = []
     try:
         for seg in transcriber.transcribe_stream(
             audio_path,
+            engine=engine_key,
             model_size=model_size,
             language=language,
-            settings=_SETTINGS,
             on_chunk=on_chunk,
-            chunk_minutes=chunk_minutes,
-            engine=engine_key,
         ):
             segments.append(seg)
             yield (
@@ -623,20 +608,24 @@ def build_ui() -> gr.Blocks:
                         )
                         trim_info_md = gr.Markdown("")
                     with gr.Column(scale=1):
+                        is_mac = settings.platform == cfg.Platform.MAC
                         engine_radio = gr.Radio(
                             label="エンジン",
-                            choices=["Whisper", "Moonshine"],
-                            value="Whisper",
+                            choices=["Haas（日本語）", "Whisper"],
+                            value="Haas（日本語）",
+                            visible=is_mac,
                         )
                         model_dd = gr.Dropdown(
                             label="Whisper モデル",
                             choices=transcriber.WHISPER_MODELS,
                             value="small",
+                            visible=False,
                         )
                         lang_dd = gr.Dropdown(
                             label="言語",
                             choices=["ja", "en", "auto"],
                             value=settings.effective_language(),
+                            visible=False,
                         )
                         diarize_chk = gr.Checkbox(
                             label="話者分離を実行（pyannote のときのみ HF トークン必須）",
@@ -655,11 +644,6 @@ def build_ui() -> gr.Blocks:
                             minimum=0,  # 空欄は 0 で届く。0・空欄は自動推定
                             maximum=20,
                             info="参加者全員の人数を入力（ほぼ聞くだけの参加者も含む）",
-                        )
-                        chunk_dd = gr.Dropdown(
-                            label="チャンク分割（長音声OOM対策）",
-                            choices=["3分", "5分", "10分"],
-                            value="5分",
                         )
 
                 transcribe_btn = gr.Button("▶ 文字起こし開始", variant="primary")
@@ -759,11 +743,11 @@ def build_ui() -> gr.Blocks:
                 engine_radio.change(
                     fn=lambda e: (gr.update(visible=e == "Whisper"), gr.update(visible=e == "Whisper")),
                     inputs=[engine_radio],
-                    outputs=[model_dd, chunk_dd],
+                    outputs=[model_dd, lang_dd],
                 )
                 transcribe_btn.click(
                     fn=_do_transcribe,
-                    inputs=[audio_input, engine_radio, model_dd, lang_dd, diarize_chk, diarize_backend_dd, diarize_n_speakers, chunk_dd, trim_start_num, trim_end_num],
+                    inputs=[audio_input, engine_radio, model_dd, lang_dd, diarize_chk, diarize_backend_dd, diarize_n_speakers, trim_start_num, trim_end_num],
                     outputs=[segments_state, transcript_box, speakers_df, apply_speakers_btn, status_md, filter_speaker_dd],
                 )
                 apply_speakers_btn.click(
