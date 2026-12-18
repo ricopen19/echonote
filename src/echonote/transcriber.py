@@ -208,6 +208,12 @@ def _stream_haas(
         recognizer.decode_stream(stream)
         result = stream.result
 
+        if len(result.timestamps) != len(result.tokens):
+            # 時刻が取れない版では本文を落とさず、塊全体を1セグメントにする
+            if text := result.text.strip():
+                yield {"start": chunk_start_sec, "end": chunk_end_sec, "text": text}
+            continue
+
         yield from _segmentize_haas_tokens(
             result.tokens,
             result.timestamps,
