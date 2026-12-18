@@ -63,7 +63,7 @@ try {
     python -m pip install uv --quiet
     Write-Host "  uv: OK" -ForegroundColor Green
 
-    uv sync --extra diarization --extra moonshine
+    uv sync --extra diarization
     Write-Host "  packages: OK" -ForegroundColor Green
 
     # --- Step 4: Download Ollama model ---
@@ -82,19 +82,18 @@ try {
         Write-Host "  Skipped. Run 'ollama pull hf.co/LiquidAI/LFM2.5-1.2B-JP-202606-GGUF:Q4_K_M' later." -ForegroundColor Yellow
     }
 
-    # --- Step 5: Download Moonshine model ---
+    # --- Step 5: Download Haas speech recognition model ---
     Write-Host ""
-    Write-Host "Step 5/5: Download Moonshine speech recognition model (approx. 200MB)" -ForegroundColor Yellow
+    Write-Host "Step 5/5: Download Haas speech recognition model (approx. 660MB)" -ForegroundColor Yellow
     Write-Host ""
-    Write-Host "  Moonshine is a lightweight transcription engine." -ForegroundColor White
-    Write-Host "  Recommended for low-spec PCs (faster than Whisper)." -ForegroundColor White
+    Write-Host "  Haas is the default Japanese speech recognition engine." -ForegroundColor White
     Write-Host "  It may take several minutes depending on your connection." -ForegroundColor Gray
     Write-Host ""
     $answer = Read-Host "  Download now? [y/N]"
     if ($answer -match "^[yY]$") {
         Write-Host "  Downloading..." -ForegroundColor Cyan
-        uv run python -c "from echonote.transcriber import _ensure_moonshine_assets; _ensure_moonshine_assets()"
-        Write-Host "  Moonshine model: OK" -ForegroundColor Green
+        uv run python -c "from echonote.transcriber import _ensure_haas_assets; _ensure_haas_assets()"
+        Write-Host "  Haas model: OK" -ForegroundColor Green
     } else {
         Write-Host "  Skipped. The model will be downloaded automatically on first use." -ForegroundColor Yellow
     }

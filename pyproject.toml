@@ -5,12 +5,13 @@ description = "音声ファイルから構造化テキスト記録を生成す�
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "faster-whisper>=1.2",
     "gradio>=5.0",
+    "huggingface_hub",
     "psutil>=5.9",
     "python-docx",
     "requests",
     "setuptools>=82.0.0",
+    "sherpa-onnx>=2.0",
 ]
 
 [project.scripts]
@@ -25,10 +26,6 @@ diarization = [
     "pyannote-audio>=3.0",
     "webrtcvad-wheels",
     "scikit-learn",
-]
-moonshine = [
-    "sherpa-onnx",
-    "huggingface_hub",
 ]
 
 [build-system]
