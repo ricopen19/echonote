@@ -125,6 +125,7 @@ def _merge_short_segments(segments: list[dict]) -> tuple[list[dict], list[int]]:
 
 def _diarize_resemblyzer(audio_path: str, segments: list[dict], n_speakers: int | None = None) -> list[dict]:
     _ensure_pkg_resources()
+    _patch_torch_load()  # torch 2.16 では resemblyzer 同梱の旧形式の重みを読めないため
     from resemblyzer import VoiceEncoder
     import numpy as np
 
@@ -153,7 +154,7 @@ def _diarize_resemblyzer(audio_path: str, segments: list[dict], n_speakers: int 
 # ── pyannote-audio ────────────────────────────────────────────────────────────
 
 def _patch_torch_load() -> None:
-    """PyTorch 2.6+ の weights_only=True デフォルト変更を pyannote 向けにパッチ。"""
+    """PyTorch 2.6+ の weights_only=True デフォルト変更を pyannote・resemblyzer 向けにパッチ。"""
     try:
         import torch
         if getattr(torch, "_echonote_load_patched", False):
