@@ -12,10 +12,15 @@ import wave
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 import psutil
 
+if TYPE_CHECKING:
+    import numpy as np
+
 Segment = dict  # {"start": float, "end": float, "text": str}
+Engine = Literal["haas", "whisper"]
 
 WHISPER_MODELS = ["tiny", "base", "small", "medium", "large-v2", "large-v3", "large-v3-turbo"]
 
@@ -39,6 +44,7 @@ _HAAS_PAUSE_SEC = 1.0
 _HAAS_MAX_SEG_SEC = 10.0
 _HAAS_END_PAD_SEC = 0.3
 _HAAS_SENTENCE_END = ("。", "？", "！", "?", "!")
+_WORD_START = (" ", "▁")  # SentencePiece の語頭。sherpa-onnx は空白で返す
 _haas_cache: dict = {}  # recognizer のシングルトンキャッシュ
 
 # Windows: システム環境の古い ORT DLL が sherpa-onnx に混入するのを防ぐため
@@ -105,14 +111,14 @@ def _get_haas_recognizer():
     return _haas_cache["recognizer"]
 
 
-def _split_haas_chunks(audio) -> list[tuple[int, object]]:
+def _split_haas_chunks(audio: np.ndarray) -> list[tuple[int, np.ndarray]]:
     """16kHz 音声を 30 秒以下の塊に分割する（22〜30 秒でエネルギー最小の箇所を切る）。"""
     if len(audio) == 0:
         return []
 
     max_samples = _HAAS_MAX_CHUNK_SEC * _SAMPLE_RATE
     min_cut = _HAAS_MIN_CUT_SEC * _SAMPLE_RATE
-    chunks: list[tuple[int, object]] = []
+    chunks: list[tuple[int, np.ndarray]] = []
     offset = 0
 
     while len(audio) - offset > max_samples:
@@ -151,9 +157,13 @@ def _segmentize_haas_tokens(
                 }
             )
 
+    prev_tok = ""
     for tok, ts in zip(tokens, timestamps):
         st = chunk_start_sec + ts
-        if cur is not None and (
+        # 空白（または ▁）始まりのトークンは語の頭。その直後の続きトークンは同じ語なので切らない
+        inside_word = prev_tok.startswith(_WORD_START) and not tok.startswith(_WORD_START)
+        prev_tok = tok
+        if cur is not None and not inside_word and (
             st - cur["last"] >= _HAAS_PAUSE_SEC or st - cur["start"] >= _HAAS_MAX_SEG_SEC
         ):
             _flush()
@@ -180,7 +190,8 @@ def _stream_haas(
     recognizer = _get_haas_recognizer()
 
     # 16kHz WAV に変換
-    tmp_wav = tempfile.mktemp(suffix=".wav")
+    fd, tmp_wav = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
     try:
         subprocess.run(
             ["ffmpeg", "-y", "-i", audio_path, "-ar", str(_SAMPLE_RATE), "-ac", "1", "-c:a", "pcm_s16le", tmp_wav],
@@ -296,7 +307,7 @@ def _stream_mlx_whisper(
 
 def transcribe_stream(
     audio_path: str | Path,
-    engine: str = "haas",
+    engine: Engine = "haas",
     model_size: str = "large-v3-turbo",
     language: str = "ja",
     on_chunk: Callable[[int, int, float, float], None] | None = None,
@@ -329,7 +340,7 @@ def transcribe_stream(
 
 def transcribe(
     audio_path: str | Path,
-    engine: str = "haas",
+    engine: Engine = "haas",
     model_size: str = "large-v3-turbo",
     language: str = "ja",
 ) -> list[Segment]:

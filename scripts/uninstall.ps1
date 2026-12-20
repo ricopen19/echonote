@@ -56,6 +56,12 @@ try {
             $deleted = $true
         }
     }
+    $echonoteCache = "$env:USERPROFILE\.cache\echonote"
+    if (Test-Path $echonoteCache) {
+        Remove-Item $echonoteCache -Recurse -Force
+        Write-Host "  Deleted: .cache\echonote (Haas model)" -ForegroundColor Green
+        $deleted = $true
+    }
     if (-not $deleted) {
         Write-Host "  キャッシュが見つかりません（スキップ）" -ForegroundColor Gray
     }
